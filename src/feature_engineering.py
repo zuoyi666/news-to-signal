@@ -272,7 +272,8 @@ def main(df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     from config import RAW_DATA_PATH
 
     if df is None:
-        df = pd.read_csv(RAW_DATA_PATH)
+        from src.labels.forward import read_daily_cache
+        df = read_daily_cache(RAW_DATA_PATH)
 
     print("Loading Loughran-McDonald dictionary...")
     lmd_df = load_lmd_dictionary()

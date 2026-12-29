@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
 
@@ -19,6 +19,8 @@ from config import (
 )
 from config import BASE_DIR, RATE_LIMITS
 from src.data.preprocess import run_preprocess_v2
+from src.preprocess import aggregate_headlines
+from src.labels.forward import KEYS, LABELS, read_daily_cache
 from src.features.engineering import run_feature_engineering
 from src.models.signal_builder import build_signals
 from src.utils.configuration import load_pipeline_config
@@ -41,7 +43,8 @@ def _apply_runtime_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     project_config.UNIVERSE_TYPE = universe_type
     project_config.UNIVERSE_PATH = UNIVERSE_PATHS.get(universe_type, project_config.UNIVERSE_PATHS["original"])
-    project_config.HOLDING_HORIZON = int(data_cfg.get("holding_horizon", HOLDING_HORIZON))
+    if float(data_cfg.get("holding_horizon", HOLDING_HORIZON)) != 5:
+        raise ValueError("The future_return_5d schema requires a five-interval horizon")
     project_config.LOOKBACK_DAYS = int(data_cfg.get("lookback_days", getattr(project_config, "LOOKBACK_DAYS", 730)))
     project_config.MAX_NEWS_PER_TICKER = int(data_cfg.get("max_news_per_ticker", MAX_NEWS_PER_TICKER))
 
@@ -90,8 +93,7 @@ def _run_synthetic(universe_type: str) -> pd.DataFrame:
         end_date="2025-03-01",
         avg_news_per_day=3,
     )
-    synthetic.to_csv(project_config.RAW_DATA_PATH, index=False)
-    return synthetic
+    return aggregate_headlines(synthetic)
 
 
 def render_summary(run_name: str, pipeline_stamp: str, baseline_df: pd.DataFrame, horizon: int) -> str:
@@ -107,10 +109,9 @@ def render_summary(run_name: str, pipeline_stamp: str, baseline_df: pd.DataFrame
         # Every candidate is listed: headlining the best |mean_ic| would be in-sample selection.
         lines.extend(["## Candidate signals (all reported)", ""])
         for row in baseline_df.itertuples(index=False):
-            lines.append(
-                f"- `{row.signal}`: mean_ic `{row.mean_ic:.6f}`, "
-                f"Newey-West t `{row.ic_t_statistic:.3f}`, annualized IR `{row.annualized_ir:.3f}`"
-            )
+            mean_ic = f"{row.mean_ic:.6f}" if pd.notna(row.mean_ic) else "unavailable"
+            t_stat = f"{row.ic_t_statistic:.3f}" if pd.notna(row.ic_t_statistic) else "unavailable"
+            lines.append(f"- `{row.signal}`: mean_ic `{mean_ic}`, Newey-West t `{t_stat}`")
     else:
         lines.append("- No baseline metrics were produced.")
     lines.extend(
@@ -123,6 +124,7 @@ def render_summary(run_name: str, pipeline_stamp: str, baseline_df: pd.DataFrame
             f"- Label: log return from Close[T'+1] to Close[T'+1+{horizon}], where T' is the first "
             "trading day on or after the news date. No transaction costs here; see cost-aware-backtest.",
             "- Significance: Newey-West t-statistics, because consecutive daily labels overlap.",
+            "- Group spreads are label diagnostics. No portfolio performance is inferred.",
         ]
     )
     return "\n".join(lines) + "\n"
@@ -148,18 +150,19 @@ def run_experiment(
     exp_cfg = cfg.get("experiment", {})
 
     # CLI/runtime wins over YAML
-    if exp_cfg.get("synthetic") is not None:
-        synthetic = bool(exp_cfg.get("synthetic"))
-    if exp_cfg.get("skip_preprocess") is not None:
-        skip_preprocess = bool(exp_cfg.get("skip_preprocess"))
+    synthetic = synthetic or bool(exp_cfg.get("synthetic"))
+    skip_preprocess = skip_preprocess or bool(exp_cfg.get("skip_preprocess"))
+    if synthetic and skip_preprocess:
+        raise ValueError("Choose synthetic news or a rebuilt cache, not both")
     if output_root is None:
         output_root = exp_cfg.get("output", {}).get("root", "artifacts/runs")
 
+    cfg.setdefault("experiment", {}).update(synthetic=synthetic, skip_preprocess=skip_preprocess)
     run_meta = _apply_runtime_config(cfg)
     run_name = run_name or exp_cfg.get("run_name") or make_run_name(experiment_name)
     run_dir = make_run_dir(output_root, run_name)
 
-    pipeline_stamp = datetime.utcnow().isoformat()
+    pipeline_stamp = datetime.now(timezone.utc).isoformat()
     cfg.setdefault("run", {})
     cfg["run"] = {
         "name": experiment_name,
@@ -183,15 +186,40 @@ def run_experiment(
             preprocess_out = run_preprocess_v2()
             preprocess_df = preprocess_out["dataframe"]
     else:
-        preprocess_df = pd.read_csv(project_config.RAW_DATA_PATH) if Path(project_config.RAW_DATA_PATH).exists() else pd.DataFrame()
+        preprocess_df = read_daily_cache(project_config.RAW_DATA_PATH)
 
-    feature_df = run_feature_engineering(preprocess_df)
-    signal_df = build_signals(feature_df)
+    if preprocess_df.empty:
+        raise ValueError("No news to score")
+    if preprocess_df.duplicated(KEYS).any() or preprocess_df[KEYS].isna().any().any():
+        raise ValueError("Expected one news row per ticker-day")
+    # Keep outcomes out of the feature and export interfaces.
+    feature_df = run_feature_engineering(preprocess_df.drop(columns=LABELS))
+    signal_df = build_signals(feature_df, save=False)
+    signal_artifacts = write_signal_snapshot(
+        signal_df,
+        signal_cols=project_config.SIGNAL_COLS,
+        output_dir=run_dir,
+        signal_version=cfg.get("features", {}).get("signal_version", "v1"),
+        horizon=project_config.HOLDING_HORIZON,
+        source="news-to-signal",
+    )
 
-    baseline_df = run_baseline(signal_df)
+    evaluation = signal_df.merge(
+        preprocess_df[KEYS + LABELS], how="left", on=KEYS, validate="one_to_one"
+    )
+    evaluation_path = run_dir / "tables" / "evaluation.csv"
+    evaluation.to_csv(evaluation_path, index=False)
+    if not synthetic:
+        # Legacy readers expect a labelled cache at the original location.
+        processed = Path(project_config.PROCESSED_PATH)
+        processed.parent.mkdir(parents=True, exist_ok=True)
+        evaluation.to_csv(processed, index=False)
+    missing_labels = int(evaluation.future_return_5d.isna().sum())
+
+    baseline_df = run_baseline(evaluation)
     walk_cfg = cfg.get("baseline", {}).get("metrics", {}).get("walkforward", {})
     walkforward_df, robustness = run_walkforward(
-        signal_df,
+        evaluation,
         train_days=int(walk_cfg.get("train_days", 180)),
         val_days=int(walk_cfg.get("val_days", 90)),
         test_days=int(walk_cfg.get("test_days", 95)),
@@ -210,23 +238,17 @@ def run_experiment(
                 "walkforward": _safe_df_to_dict_list(walkforward_df),
                 "robustness": robustness,
                 "run_metadata": cfg.get("run", {}),
+                "missing_labels": missing_labels,
             },
             f,
             indent=2,
         )
 
-    signal_artifacts = write_signal_snapshot(
-        signal_df,
-        signal_cols=project_config.SIGNAL_COLS,
-        output_dir=run_dir,
-        signal_version=cfg.get("features", {}).get("signal_version", "v1"),
-        horizon=project_config.HOLDING_HORIZON,
-        source="news-to-signal",
-    )
-
     summary_path = run_dir / "summary.md"
     summary_path.write_text(
-        render_summary(run_name, pipeline_stamp, baseline_df, project_config.HOLDING_HORIZON),
+        render_summary(run_name, pipeline_stamp, baseline_df, project_config.HOLDING_HORIZON)
+        + f"- Missing labels: {missing_labels} of {len(evaluation)} ticker-days.\n"
+        + ("- Synthetic news has no outcome labels. This run checks the pipeline only.\n" if synthetic else ""),
         encoding="utf-8",
     )
 
@@ -236,6 +258,7 @@ def run_experiment(
         "run_config": str(run_dir / "run_config.yaml"),
         "metrics": str(metrics_path),
         "summary": str(summary_path),
+        "evaluation_table": str(evaluation_path),
         "baseline_table": str(baseline_path),
         "walkforward_table": str(walkforward_path),
         "signals": signal_artifacts,

@@ -4,6 +4,16 @@ This repository is the upstream signal-construction layer in the research stack.
 
 > **Status:** a finished prototype. It makes no performance claims: the news history available from free APIs is short, and the saved case study was too small to support any conclusion.
 
+## What can be checked offline?
+
+Install the requirements and pytest, then run `python -m pytest -q tests`. The [case study](notebooks/case_study.ipynb) starts with invented headlines. Three checks separate the text model from downstream evaluation.
+
+- [Headline order](tests/test_aggregation.py). Six permutations leave the score unchanged. Replacing a positive word lowers it by 1/16.
+- [Signal availability](tests/test_signal_boundaries.py). Remove one future closing price. Both preprocessors retain the same 18 exported signal rows for two days, three assets and three scores. One outcome is now missing.
+- [Direction and timing](tests/test_evaluation_boundaries.py). For low, middle and high signal groups with mean log labels +0.02, 0 and −0.01, the signed spread is **−0.03**. The old range was +0.03. Overlapping five-interval labels cannot be compounded as a portfolio return series.
+
+**Migration.** Rebuild raw daily and processed files from the original news and prices in a fresh run directory. Older caches discarded rows before scoring. Adding empty columns cannot recover those rows. Discard old spread, hit-rate and strategy-risk interpretations. Baseline and split reports no longer include portfolio Sharpe, Sortino, Calmar, drawdown, annualised IR or portfolio volatility. Use an execution ledger to evaluate trading assumptions. No historical performance has been re-estimated here.
+
 ## Problem
 
 Can textual features from financial news predict short-horizon cross-sectional equity returns?
@@ -85,7 +95,7 @@ The folders under `src/` are thin entry points; most of the logic sits in older 
 | IC, spreads, walk-forward | `src/validation/evaluation.py` | `src/evaluation.py`, `src/walkforward.py` |
 | Export for the backtest | `src/utils/signal_schema.py` | |
 
-Also present: `src/preprocess.py`, the first, Yahoo-only pipeline, which the case-study notebook still uses; `src/kaggle_data_loader.py`, which generates the data for `--synthetic` runs; and, from the earlier layout and not used by the pipeline, `src/kaggle_integration.py` (a stand-alone dataset downloader), `src/yahoo_enhanced.py` and `notebook/` (a marker pointing to `notebooks/`).
+Also present: `src/preprocess.py`, the original Yahoo-only path; `src/kaggle_data_loader.py`, which generates the data for `--synthetic` runs; and, from the earlier layout and not used by the pipeline, `src/kaggle_integration.py` (a stand-alone dataset downloader), `src/yahoo_enhanced.py` and `notebook/` (a marker pointing to `notebooks/`).
 
 ## Data
 
@@ -103,7 +113,7 @@ Also present: `src/preprocess.py`, the first, Yahoo-only pipeline, which the cas
 
 - Forward return label: `future_return_5d = ln(Close[T'+1+5] / Close[T'+1])`, where `T'` is the first trading day on or after the news date
 - The label skips one day after the news (entry at `Close[T'+1]`) and then covers exactly 5 trading intervals
-- It is a log return. Rank IC is unaffected; spread statistics are close to, but not exactly, simple-return spreads
+- The CLI fixes the horizon at five observed price intervals. The log transform preserves ranks of positive price ratios. Differences in mean log returns are label diagnostics.
 
 ### Features
 
@@ -117,14 +127,13 @@ Also present: `src/preprocess.py`, the first, Yahoo-only pipeline, which the cas
 
 ## Validation
 
-Validation modules include:
+The CLI computes features without outcomes and writes the signal snapshot first. It left-joins labels one-to-one on date and ticker into `tables/evaluation.csv`. The missing-label count is in `metrics.json`. The synthetic CLI generates unlabelled text for a pipeline check.
 
-- Cross-sectional IC and spread metrics
-- Baseline comparison across candidate signals; `summary.md` reports every candidate rather than the best one
-- Chronological train / validation / test split with purged boundaries. Rows within `HOLDING_HORIZON + 2` business days before the next period are dropped, because their 5-day labels overlap that period (one extra day covers an exchange holiday)
-- IC significance from Newey-West t-statistics (lags = holding horizon), because consecutive daily labels overlap. The plain t-test is kept as `t_statistic_naive` for comparison
-
-All experiments are standardized by run name and persisted as machine-readable artifacts.
+- Freeze groups using finite scores only. The defaults use terciles for 9–14 names and quintiles for 15 or more. Smaller dates are ineligible. Equal scores share their midrank. All-equal scores produce no directional spread.
+- Average finite log labels within the fixed groups. Subtract the lowest signal group from the highest. A missing endpoint produces a missing spread. A partially labelled group uses the observed members, which can still bias evaluation.
+- `n_days` counts signal dates. `spread_days` and `ic_days` count scorable dates separately. `missing_spread_days` counts eligible dates without a spread. Hit rates are positive fractions among scored observations. Rank IC uses available pairs and needs three or more observations with variation in both series.
+- For each time split, purge a whole signal date if any observed label ends on or after the next period starts. Assume that closes are available at that close. Also keep a weekday buffer (default seven business days). Use actual endpoints even when price rows are missing. Absent sessions can extend elapsed time. The data do not establish when a vendor delivered each item.
+- Report all configured signals. Newey–West uses five lags of observed ICs by default. This is a heuristic on sparse calendars and does not adjust for multiple searches. The split consistency flag is descriptive.
 
 ## Results
 
@@ -134,9 +143,21 @@ All experiments are standardized by run name and persisted as machine-readable a
   - `artifacts/runs/exp_YYYYMMDD_name/summary.md`
   - `artifacts/runs/exp_YYYYMMDD_name/tables/baseline_comparison.csv`
   - `artifacts/runs/exp_YYYYMMDD_name/tables/walkforward.csv`
+  - `artifacts/runs/exp_YYYYMMDD_name/tables/evaluation.csv` (local only)
   - `artifacts/runs/exp_YYYYMMDD_name/signals.parquet` (preferred)
   - `artifacts/runs/exp_YYYYMMDD_name/signals.csv` (fallback when parquet support is unavailable)
   - `artifacts/runs/exp_YYYYMMDD_name/signals_manifest.json`
+
+## Downstream timing check
+
+With both repositories checked out side by side, install both requirements files and pytest in one environment. Run from this repository:
+
+```bash
+cd ../cost-aware-backtest
+NEWS_TO_SIGNAL_ROOT=../news-to-signal python -m pytest -q integration/news_to_signal.py
+```
+
+The consumer invokes [the timing fixture](examples/export_timing_case.py) and [the dictionary example](examples/export_headline_case.py) in a separate Python process. The first uses invented ranks. The second scores six headlines for four names and repeats the run in reverse order. Both use a temporary Parquet export. The horizon identifies the upstream label. To match five close-to-close intervals in the timing fixture, delay entry by one bar and hold six bars inclusive, from the first close through the sixth. The downstream default enters at the open and holds three bars.
 
 ## Downstream Usage
 
@@ -215,7 +236,7 @@ Files that should stay local:
 
 - Survivorship bias from the static universe, and ticker changes are not tracked.
 - Short news history from free APIs; coverage depends on universe and date.
-- Log-return labels: rank IC is unaffected, but spread statistics are close to, not exactly, simple-return spreads.
+- Selection into the observed-label sample may be non-random. Report its coverage.
 - No transaction costs at this stage.
 - Results are not research-grade evidence.
 
@@ -231,7 +252,7 @@ Details are under [Limitations](#limitations) below.
 
 ## Reproducibility
 
-Use config-first execution and always use a fresh run name:
+For an offline pipeline check, run `python cli.py run --synthetic --universe original`. For live data, use a fresh run name and configure data access separately.
 
 ```bash
 cp .env.example .env
@@ -254,7 +275,7 @@ python run_phase1.py --synthetic --universe sp500
 
 ## Next steps
 
-- Move notebook workflow to `notebooks/` and ensure outputs consume artifact files
+- Check historical data delivery timestamps against the intended execution cutoff
 - Add richer visualization generation under `artifacts/runs/*/figures`
 - Add more baselines and model variants under `src/models`
 - Add schema checks in CI for signal manifest and metrics output

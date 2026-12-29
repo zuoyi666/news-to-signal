@@ -1,13 +1,5 @@
-# Notebooks
+# Case study
 
-Canonical notebooks directory for research writeups and exploratory analysis.
+Open [case_study.ipynb](case_study.ipynb) in the notebooks directory. The default checks use synthetic inputs, the bundled dictionary and the same project functions as the command line. No credentials or downloads are required.
 
-Canonical notebook:
-
-- `notebooks/case_study.ipynb`
-
-Recommendation: keep notebooks as readable analysis narratives; keep production code and experiments in `src/` + `cli.py`.
-
-By default, notebook output variables in this repo (`FIGURES_DIR`, `TABLES_DIR`) are
-resolved to the latest `artifacts/runs/exp_YYYYMMDD_name/` directory so outputs are
-aligned with CLI runs.
+To inspect a run locally, point `evaluation_path` at a freshly rebuilt `tables/evaluation.csv`. That file can contain raw news and evaluation labels. Keep it and any notebook output private. The old examples predate the change to signed spreads and the separation of outcomes from signal construction.

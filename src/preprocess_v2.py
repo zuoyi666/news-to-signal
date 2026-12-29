@@ -11,31 +11,31 @@ import time
 import warnings
 from datetime import datetime, timedelta
 
-import numpy as np
 import pandas as pd
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import config
 from config import (
-    BASE_DIR,
     DATA_SOURCE_PRIORITY,
     ENABLE_Finnhub,
     ENABLE_FMP,
     HOLDING_HORIZON,
     LOOKBACK_DAYS,
     MAX_NEWS_PER_TICKER,
-    RATE_LIMITS,
     RAW_DATA_PATH,
-    UNIVERSE_PATH,
 )
+from src.labels.forward import attach_labels, forward_labels
+from src.preprocess import aggregate_headlines
 from src.data_sources import NewsAggregator, PriceDataAggregator
 
 warnings.filterwarnings("ignore")
 
 
-def load_universe(universe_path: str = UNIVERSE_PATH) -> list[str]:
+def load_universe(universe_path: str = None) -> list[str]:
     """Load ticker universe from CSV."""
+    universe_path = universe_path or config.UNIVERSE_PATH
     df = pd.read_csv(universe_path)
     tickers = df["ticker"].tolist()
     print(f"Loaded {len(tickers)} tickers from {universe_path}")
@@ -98,106 +98,24 @@ def compute_forward_returns_v2(
     Compute forward returns using multi-source price data.
     """
     if news_df.empty:
-        news_df["future_return_5d"] = pd.Series(dtype=float)
-        return news_df
+        return attach_labels(news_df, lambda _: None, horizon)
+    prices = PriceDataAggregator()
+    dates = pd.to_datetime(news_df["date"])
 
-    price_agg = PriceDataAggregator()
+    def fetch(ticker):
+        frame = prices.fetch_prices(ticker, dates.min() - timedelta(days=10),
+                                    dates.max() + timedelta(days=horizon + 10))
+        time.sleep(0.1)
+        return frame
 
-    # Determine date range
-    min_date = pd.to_datetime(news_df["date"]).min() - timedelta(days=10)
-    max_date = pd.to_datetime(news_df["date"]).max() + timedelta(days=horizon + 10)
-
-    tickers = news_df["ticker"].unique()
-
-    returns = []
-    for i, ticker in enumerate(tickers):
-        if i % 10 == 0:
-            print(f"  Fetching prices... {i}/{len(tickers)}")
-
-        price_df = price_agg.fetch_prices(ticker, min_date, max_date)
-
-        ticker_news = news_df[news_df["ticker"] == ticker].copy()
-        for idx, row in ticker_news.iterrows():
-            ret = compute_single_return(row["date"], price_df, horizon)
-            returns.append({"idx": idx, "future_return_5d": ret})
-
-        time.sleep(0.1)  # Be polite
-
-    returns_df = pd.DataFrame(returns)
-    if not returns_df.empty:
-        news_df = news_df.copy()
-        news_df["future_return_5d"] = returns_df.set_index("idx")["future_return_5d"]
-
-    return news_df
+    return attach_labels(news_df, fetch, horizon)
 
 
 def compute_single_return(
     news_date: datetime, price_df: pd.DataFrame, horizon: int
 ) -> float:
-    """Compute forward return for a single news item."""
-    if price_df is None or price_df.empty:
-        return np.nan
-
-    price_df = price_df.sort_values("Date").reset_index(drop=True)
-    trading_days = price_df["Date"].tolist()
-
-    # Find T' - first trading day on or after news date
-    t_prime_idx = None
-    for i, td in enumerate(trading_days):
-        if pd.Timestamp(td).normalize() >= pd.Timestamp(news_date).normalize():
-            t_prime_idx = i
-            break
-
-    if t_prime_idx is None:
-        return np.nan
-
-    # Enter at Close[T'+1] and hold `horizon` full trading intervals:
-    # ln(Close[T'+1+horizon] / Close[T'+1]).
-    entry_idx = t_prime_idx + 1
-    exit_idx = entry_idx + horizon
-
-    if exit_idx >= len(trading_days):
-        return np.nan
-
-    entry_price = price_df.iloc[entry_idx]["Close"]
-    exit_price = price_df.iloc[exit_idx]["Close"]
-
-    if pd.isna(entry_price) or pd.isna(exit_price) or entry_price <= 0:
-        return np.nan
-
-    return np.log(exit_price / entry_price)
-
-
-def aggregate_headlines(news_df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate headlines by ticker-date."""
-    if news_df.empty:
-        return pd.DataFrame(
-            columns=["date", "ticker", "headline", "headline_count", "source", "future_return_5d"]
-        )
-
-    df = news_df.copy()
-    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
-
-    # Group by ticker and date
-    grouped = df.groupby(["ticker", "date"]).agg({
-        "headline": lambda x: " | ".join(x.astype(str)),
-        "source": "first",
-        "future_return_5d": "first",
-    }).reset_index()
-
-    # Count headlines per group
-    counts = df.groupby(["ticker", "date"]).size().reset_index(name="headline_count")
-    grouped = grouped.merge(counts, on=["ticker", "date"])
-
-    # `headline` keeps every headline of the ticker-day, joined with " | ", because the text
-    # features are computed from it. (It used to be replaced by the last headline only, which
-    # dropped the others from the features while headline_count still counted them.)
-
-    # Reorder columns
-    cols = ["date", "ticker", "headline", "headline_count", "source", "future_return_5d"]
-    grouped = grouped[cols]
-
-    return grouped
+    """Compute one log return using the same sessions as batch processing."""
+    return forward_labels(pd.Series([news_date]), price_df, horizon)["future_return_5d"].iat[0]
 
 
 def run_quality_assertions_v2(df: pd.DataFrame) -> pd.DataFrame:
@@ -236,12 +154,11 @@ def run_quality_assertions_v2(df: pd.DataFrame) -> pd.DataFrame:
     if len(date_counts) > 0:
         low_coverage = date_counts[date_counts < 5]
         if len(low_coverage) > 0:
-            print(f"! {len(low_coverage)} dates with <5 observations (using tercile fallback)")
+            print(f"! {len(low_coverage)} dates with <5 observations")
 
     # Check 5: extreme returns
     extreme_returns = df_valid[df_valid["future_return_5d"].abs() > 0.5]
-    assert len(extreme_returns) == 0, f"Found {len(extreme_returns)} extreme returns (>50%)"
-    print("✓ No abnormal price gaps detected")
+    print(f"Absolute log labels above 0.5: {len(extreme_returns)}")
 
     return df
 
@@ -254,41 +171,36 @@ def main_v2() -> pd.DataFrame:
     print("News Preprocessing Pipeline v2 - Phase 1 Optimization")
     print("=" * 70)
     print(f"Configuration:")
-    print(f"  Universe: {UNIVERSE_PATH}")
-    print(f"  Lookback: {LOOKBACK_DAYS} days")
+    print(f"  Universe: {config.UNIVERSE_PATH}")
+    print(f"  Lookback: {config.LOOKBACK_DAYS} days")
     print(f"  Sources: {', '.join(DATA_SOURCE_PRIORITY)}")
     print(f"  APIs: Finnhub={ENABLE_Finnhub}, FMP={ENABLE_FMP}")
     print("=" * 70)
 
     # Step 1: Load universe
-    print("\n[1/5] Loading universe...")
+    print("\n[1/6] Loading universe...")
     tickers = load_universe()
 
     # Step 2: Fetch news from multiple sources
-    print("\n[2/5] Fetching news from multiple sources...")
-    news_df = fetch_news_multi_source(tickers)
+    print("\n[2/6] Fetching news from multiple sources...")
+    news_df = fetch_news_multi_source(tickers, config.LOOKBACK_DAYS, config.MAX_NEWS_PER_TICKER)
 
     if news_df.empty:
         print("ERROR: No news data fetched. Check API keys and connectivity.")
         return pd.DataFrame()
 
     # Step 3: Compute forward returns
-    print("\n[3/5] Computing forward returns...")
+    print("\n[3/6] Computing forward returns...")
     news_df = compute_forward_returns_v2(news_df, HOLDING_HORIZON)
 
     # Step 4: Aggregate
-    print("\n[4/5] Aggregating headlines...")
+    print("\n[4/6] Aggregating headlines...")
     df = aggregate_headlines(news_df)
     print(f"After aggregation: {len(df)} rows")
 
     # Step 5: Quality checks
-    print("\n[5/5] Running quality checks...")
+    print("\n[5/6] Running quality checks...")
     df = run_quality_assertions_v2(df)
-
-    # Drop rows without forward returns
-    initial_rows = len(df)
-    df = df[df["future_return_5d"].notna()].copy()
-    print(f"Dropped {initial_rows - len(df)} rows with missing forward returns")
 
     # Save
     print("\n[6/6] Saving to CSV...")

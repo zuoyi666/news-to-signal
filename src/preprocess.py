@@ -16,6 +16,7 @@ import feedparser
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from src.labels.forward import attach_labels, forward_labels, LABELS
 from config import (
     BASE_DIR,
     HOLDING_HORIZON,
@@ -145,7 +146,7 @@ def fetch_prices(ticker: str, start_date: datetime, end_date: datetime, max_retr
 
             hist = hist.reset_index()
             hist["Date"] = pd.to_datetime(hist["Date"]).dt.tz_localize(None)
-            hist = hist[["Date", "Close"]].dropna()
+            hist = hist[["Date", "Close"]].dropna(subset=["Date"])
 
             _price_cache[cache_key] = hist
             return hist
@@ -196,36 +197,8 @@ def compute_forward_return(
     Returns:
         Forward return as float, or None if cannot be computed.
     """
-    if price_df is None or price_df.empty:
-        return None
-
-    price_df = price_df.sort_values("Date").reset_index(drop=True)
-    trading_days = price_df["Date"].tolist()
-
-    # Find T' - first trading day on or after news date
-    t_prime_idx = None
-    for i, td in enumerate(trading_days):
-        if pd.Timestamp(td).normalize() >= pd.Timestamp(news_date).normalize():
-            t_prime_idx = i
-            break
-
-    if t_prime_idx is None:
-        return None
-
-    # Enter at Close[T'+1] and hold `horizon` full trading intervals.
-    entry_idx = t_prime_idx + 1
-    exit_idx = entry_idx + horizon
-
-    if exit_idx >= len(trading_days):
-        return None
-
-    entry_price = price_df.iloc[entry_idx]["Close"]
-    exit_price = price_df.iloc[exit_idx]["Close"]
-
-    if pd.isna(entry_price) or pd.isna(exit_price) or entry_price <= 0:
-        return None
-
-    return np.log(exit_price / entry_price)
+    value = forward_labels(pd.Series([news_date]), price_df, horizon)["future_return_5d"].iat[0]
+    return None if pd.isna(value) else float(value)
 
 
 def add_forward_returns(news_df: pd.DataFrame, horizon: int = HOLDING_HORIZON) -> pd.DataFrame:
@@ -240,36 +213,16 @@ def add_forward_returns(news_df: pd.DataFrame, horizon: int = HOLDING_HORIZON) -
         DataFrame with added future_return_5d column.
     """
     if news_df.empty:
-        news_df["future_return_5d"] = pd.Series(dtype=float)
-        return news_df
+        return attach_labels(news_df, lambda _: None, horizon)
+    dates = pd.to_datetime(news_df["date"])
 
-    # Determine date range for price fetching
-    min_date = pd.to_datetime(news_df["date"]).min() - timedelta(days=10)
-    max_date = pd.to_datetime(news_df["date"]).max() + timedelta(days=horizon + 10)
+    def fetch(ticker):
+        prices = fetch_prices(ticker, dates.min() - timedelta(days=10),
+                              dates.max() + timedelta(days=horizon + 10))
+        time.sleep(0.3)
+        return prices
 
-    tickers = news_df["ticker"].unique()
-
-    returns = []
-    for ticker in tickers:
-        print(f"Fetching prices for {ticker}...")
-        price_df = fetch_prices(ticker, min_date, max_date)
-
-        ticker_news = news_df[news_df["ticker"] == ticker].copy()
-        for idx, row in ticker_news.iterrows():
-            ret = compute_forward_return(ticker, row["date"], price_df, horizon)
-            returns.append({
-                "idx": idx,
-                "future_return_5d": ret,
-            })
-
-        time.sleep(0.3)  # Be polite to yfinance
-
-    returns_df = pd.DataFrame(returns)
-    if not returns_df.empty:
-        news_df = news_df.copy()
-        news_df["future_return_5d"] = returns_df.set_index("idx")["future_return_5d"]
-
-    return news_df
+    return attach_labels(news_df, fetch, horizon)
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -277,46 +230,27 @@ def add_forward_returns(news_df: pd.DataFrame, horizon: int = HOLDING_HORIZON) -
 # ───────────────────────────────────────────────────────────────────────────────
 
 def aggregate_headlines(news_df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Aggregate multiple headlines on the same ticker-date into one row.
-
-    For each ticker-date combination:
-    - Keep the last headline (for display purposes)
-    - Count total headlines that day
-    - Concatenate all headline text internally for feature engineering
-
-    Args:
-        news_df: DataFrame with ticker, date, headline columns.
-
-    Returns:
-        Aggregated DataFrame.
-    """
+    """Keep all headlines and at most one consistent outcome per ticker-day."""
     if news_df.empty:
-        return pd.DataFrame(columns=["date", "ticker", "headline", "headline_count", "source", "future_return_5d"])
-
+        return pd.DataFrame(columns=["date", "ticker", "headline", "headline_count", "source", *LABELS])
     df = news_df.copy()
-    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
-
-    # Group by ticker and date
-    grouped = df.groupby(["ticker", "date"]).agg({
-        "headline": lambda x: " | ".join(x.astype(str)),  # Concatenate all headlines
-        "source": "first",
-        "future_return_5d": "first",  # Same for all rows in group
-    }).reset_index()
-
-    # Count headlines per group
-    counts = df.groupby(["ticker", "date"]).size().reset_index(name="headline_count")
-    grouped = grouped.merge(counts, on=["ticker", "date"])
-
-    # `headline` keeps every headline of the ticker-day, joined with " | ", because the text
-    # features are computed from it. (It used to be replaced by the last headline only, which
-    # dropped the others from the features while headline_count still counted them.)
-
-    # Reorder columns
-    cols = ["date", "ticker", "headline", "headline_count", "source", "future_return_5d"]
-    grouped = grouped[cols]
-
-    return grouped
+    df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None).dt.normalize()
+    for col, default in zip(LABELS, [np.nan, pd.NaT, pd.NaT]):
+        if col not in df:
+            df[col] = default
+    if df[["ticker", "date"]].isna().any().any():
+        raise ValueError("Each headline needs a ticker and date")
+    groups = df.groupby(["ticker", "date"])
+    if (groups[LABELS].nunique() > 1).any().any():
+        raise ValueError("Conflicting labels for one ticker-day")
+    daily = groups.agg(
+        headline=("headline", lambda x: " | ".join(x.astype(str))),
+        headline_count=("headline", "size"),
+        source=("source", "first"),
+        **{col: (col, "first") for col in LABELS},
+    ).reset_index()
+    daily["future_return_5d"] = pd.to_numeric(daily["future_return_5d"])
+    return daily[["date", "ticker", "headline", "headline_count", "source", *LABELS]]
 
 
 def run_quality_assertions(df: pd.DataFrame) -> pd.DataFrame:
@@ -326,9 +260,7 @@ def run_quality_assertions(df: pd.DataFrame) -> pd.DataFrame:
     Checks:
     - date column has no nulls
     - ticker column has no nulls
-    - future_return_5d non-null ratio >= 0.80 on eligible rows
-    - each cross-section date has at least 5 valid observations
-    - no abnormal price gaps (daily return > 50% in absolute value)
+    - report coverage and extreme labels without filtering the signal universe
 
     Args:
         df: DataFrame to validate.
@@ -349,7 +281,7 @@ def run_quality_assertions(df: pd.DataFrame) -> pd.DataFrame:
     assert df["ticker"].isna().sum() == 0, "ticker column contains null values"
     print("✓ ticker column has no nulls")
 
-    # Check 3: future_return_5d non-null ratio >= 0.80 on rows where
+    # Check 3: future_return_5d non-null ratio on rows where
     # a full holding horizon is expected to be available (the label ends
     # HOLDING_HORIZON + 1 trading days after T').
     cutoff_date = (pd.to_datetime(df["date"]).max() - pd.offsets.BDay(HOLDING_HORIZON + 1)).normalize()
@@ -361,12 +293,8 @@ def run_quality_assertions(df: pd.DataFrame) -> pd.DataFrame:
         print("! Skipping future_return_5d coverage assertion: no eligible rows with full horizon yet")
     else:
         non_null_ratio = df.loc[eligible_mask, "future_return_5d"].notna().mean()
-        assert non_null_ratio >= 0.80, (
-            f"future_return_5d non-null ratio on eligible rows {non_null_ratio:.2%} < 80% "
-            f"(eligible={eligible_count}, ineligible={ineligible_count})"
-        )
         print(
-            "✓ future_return_5d non-null ratio on eligible rows: "
+            "future_return_5d non-null ratio on eligible rows: "
             f"{non_null_ratio:.2%} (eligible={eligible_count}, ineligible={ineligible_count})"
         )
 
@@ -381,13 +309,9 @@ def run_quality_assertions(df: pd.DataFrame) -> pd.DataFrame:
     else:
         has_valid = valid_counts.reindex(eligible_dates, fill_value=0) > 0
         date_coverage_ratio = has_valid.mean()
-        assert date_coverage_ratio >= 0.80, (
-            f"Eligible date coverage with >=1 valid observation {date_coverage_ratio:.2%} < 80%"
-        )
-
         low_coverage_dates = valid_counts[valid_counts < 5].sort_index()
         print(
-            "✓ Eligible date coverage with >=1 valid observation: "
+            "Eligible date coverage with >=1 valid observation: "
             f"{date_coverage_ratio:.2%} ({int(has_valid.sum())}/{len(eligible_dates)})"
         )
         if len(low_coverage_dates) > 0:
@@ -396,11 +320,9 @@ def run_quality_assertions(df: pd.DataFrame) -> pd.DataFrame:
                 f"{low_coverage_dates.to_dict()}"
             )
 
-    # Check 5: no abnormal price gaps (daily return > 50%)
-    # Compute daily returns from future_return_5d where available
+    # Diagnostics on multi-session log labels do not determine signal eligibility.
     extreme_returns = df_valid[df_valid["future_return_5d"].abs() > 0.5]
-    assert len(extreme_returns) == 0, f"Found {len(extreme_returns)} extreme return values (>50%)"
-    print("✓ No abnormal price gaps detected")
+    print(f"Absolute log labels above 0.5: {len(extreme_returns)}")
 
     return df
 
@@ -434,9 +356,7 @@ def main() -> pd.DataFrame:
 
     if news_df.empty:
         print("WARNING: No news data fetched. Returning empty DataFrame.")
-        empty_df = pd.DataFrame(columns=["date", "ticker", "headline", "headline_count", "source", "future_return_5d"])
-        empty_df.to_csv(RAW_DATA_PATH, index=False)
-        return empty_df
+        return aggregate_headlines(news_df)
 
     # Step 2: Add forward returns
     print("\n[2/5] Computing forward returns...")
@@ -450,11 +370,6 @@ def main() -> pd.DataFrame:
     # Step 4: Quality assertions
     print("\n[4/5] Running quality checks...")
     df = run_quality_assertions(df)
-
-    # Drop rows where forward return cannot be computed
-    initial_rows = len(df)
-    df = df[df["future_return_5d"].notna()].copy()
-    print(f"Dropped {initial_rows - len(df)} rows with missing forward returns")
 
     # Step 5: Save
     print("\n[5/5] Saving to CSV...")
