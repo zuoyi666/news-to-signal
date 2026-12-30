@@ -11,21 +11,43 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from config import HOLDING_HORIZON, SIGNAL_COLS
-from src.evaluation import (
-    compute_daily_ic,
-    compute_daily_spread,
-    compute_ic_statistics,
-    compute_risk_adjusted_metrics,
-)
+import config
+from src.evaluation import signal_diagnostics
 
 
 def _purge_before(split_df: pd.DataFrame, next_start, purge_bdays: int) -> pd.DataFrame:
-    """Drop rows whose forward-return label overlaps the next period."""
+    """Keep whole dates whose observed labels were available before next_start.
+
+    The weekday buffer is only an additional embargo. On irregular calendars
+    actual exit closes can be later. Purging individual assets would change
+    the cross-section, so the latest close determines the fate of the date.
+    """
     if next_start is None or split_df.empty:
         return split_df
-    cutoff = pd.Timestamp(next_start) - pd.offsets.BDay(purge_bdays)
-    return split_df[split_df["date"] <= cutoff]
+    if purge_bdays < 0:
+        raise ValueError("purge_bdays must be non-negative")
+    boundary = pd.Timestamp(next_start)
+    dates = pd.to_datetime(split_df["date"])
+    keep = (dates < boundary) & (dates <= boundary - pd.offsets.BDay(purge_bdays))
+    if "label_end" not in split_df:
+        if "future_return_5d" in split_df:
+            raise ValueError("Rebuild the panel with actual label_end dates")
+        # A calendar-only preview has no outcomes to purge.
+        return split_df.loc[keep]
+    ends = pd.to_datetime(split_df["label_end"])
+    if "future_return_5d" in split_df:
+        observed = np.isfinite(pd.to_numeric(split_df["future_return_5d"]))
+        if (observed & ends.isna()).any():
+            raise ValueError("Observed forward label has no label_end")
+    if (ends <= dates).any():
+        raise ValueError("label_end must follow the signal date")
+    if "label_start" in split_df:
+        starts = pd.to_datetime(split_df["label_start"])
+        # A recent signal may already have an entry price but no exit yet.
+        if (starts.isna() & ends.notna()).any() or (starts <= dates).any() or (ends <= starts).any():
+            raise ValueError("Expected date < label_start < label_end")
+    unsafe_dates = dates[ends >= boundary]
+    return split_df.loc[keep & ~dates.isin(unsafe_dates)]
 
 
 def split_data_by_date(
@@ -33,16 +55,16 @@ def split_data_by_date(
     train_days: int = 180,
     val_days: int = 90,
     test_days: int = 95,
-    purge_bdays: int = HOLDING_HORIZON + 2,
+    purge_bdays: Optional[int] = None,
 ) -> dict[str, pd.DataFrame]:
     """
     Split data into train/validation/test sets by date, purging the boundaries.
 
     A row dated d carries a label from Close[d'+1] to Close[d'+1+HOLDING_HORIZON]
     (d' = first trading day on or after d), so rows just before the next period
-    share price data with that period's labels. Rows within `purge_bdays`
-    business days of the next period's first date are therefore dropped; the
-    default (horizon + 2) covers the label plus one exchange holiday.
+    can share price data with that period's labels. The actual exit close
+    must precede the next signal date, in addition to the weekday embargo.
+    Close prices are assumed available at that close.
 
     Args:
         df: DataFrame with 'date' column.
@@ -55,6 +77,8 @@ def split_data_by_date(
         Dictionary with 'train', 'validation', 'test' DataFrames, the number of
         dates kept in each, and the number of dates purged from train/validation.
     """
+    if purge_bdays is None:
+        purge_bdays = config.HOLDING_HORIZON + 2
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
 
@@ -80,8 +104,8 @@ def split_data_by_date(
     val_dates = unique_dates[train_end:val_end]
     test_dates = unique_dates[val_end:val_end + test_days]
 
-    val_start = val_dates[0] if len(val_dates) else None
     test_start = test_dates[0] if len(test_dates) else None
+    val_start = val_dates[0] if len(val_dates) else test_start
     train_df = _purge_before(df[df["date"].isin(train_dates)], val_start, purge_bdays)
     val_df = _purge_before(df[df["date"].isin(val_dates)], test_start, purge_bdays)
     test_df = df[df["date"].isin(test_dates)]
@@ -99,48 +123,10 @@ def split_data_by_date(
 
 
 def evaluate_on_split(df: pd.DataFrame, signal_col: str) -> dict:
-    """
-    Evaluate a signal on a data split.
-
-    Args:
-        df: DataFrame containing the split data.
-        signal_col: Signal column name.
-
-    Returns:
-        Dictionary with evaluation metrics.
-    """
-    if df.empty or signal_col not in df.columns:
-        return {
-            "n_days": 0,
-            "mean_ic": np.nan,
-            "ic_t_stat": np.nan,
-            "ic_p_value": np.nan,
-            "annualized_ir": np.nan,
-            "mean_spread": np.nan,
-            "sharpe_ratio": np.nan,
-            "max_drawdown": np.nan,
-        }
-
-    # Compute metrics
-    ic_series = compute_daily_ic(df, signal_col)
-    spread_series = compute_daily_spread(df, signal_col)
-
-    ic_stats = compute_ic_statistics(ic_series)
-    risk_metrics = compute_risk_adjusted_metrics(spread_series)
-
-    return {
-        "n_days": len(ic_series),
-        "mean_ic": ic_stats["mean_ic"],
-        "ic_t_stat": ic_stats["t_statistic"],
-        "ic_p_value": ic_stats["p_value"],
-        "significant_5pct": ic_stats["significant_5pct"],
-        "annualized_ir": ic_stats["annualized_ir"],
-        "mean_spread": spread_series.mean() if len(spread_series) > 0 else np.nan,
-        "sharpe_ratio": risk_metrics["sharpe_ratio"],
-        "sortino_ratio": risk_metrics["sortino_ratio"],
-        "max_drawdown": risk_metrics["max_drawdown"],
-        "calmar_ratio": risk_metrics["calmar_ratio"],
-    }
+    """Report the same diagnostics as the baseline, retaining the split t-stat key."""
+    metrics = signal_diagnostics(df, signal_col)
+    metrics["ic_t_stat"] = metrics.pop("ic_t_statistic")
+    return metrics
 
 
 def run_walkforward_analysis(
@@ -167,12 +153,12 @@ def run_walkforward_analysis(
         DataFrame with results for each signal and period.
     """
     if signal_cols is None:
-        signal_cols = SIGNAL_COLS
+        signal_cols = config.SIGNAL_COLS
 
     # Split data
     splits = split_data_by_date(df, train_days, val_days, test_days)
 
-    print(f"Data split:")
+    print("Data split:")
     print(f"  Training:   {splits['train_dates']} days")
     print(f"  Validation: {splits['val_dates']} days")
     print(f"  Test:       {splits['test_dates']} days")
@@ -210,7 +196,9 @@ def check_robustness(walkforward_df: pd.DataFrame) -> dict:
     A robust signal should:
     1. Have consistent sign of IC across periods
     2. Be statistically significant in at least one period
-    3. Not deteriorate significantly from validation to test
+
+    Deterioration is reported separately. This descriptive flag is not
+    a multiple-testing adjustment or evidence of trading performance.
 
     Args:
         walkforward_df: Output from run_walkforward_analysis.
@@ -219,6 +207,9 @@ def check_robustness(walkforward_df: pd.DataFrame) -> dict:
         Dictionary with robustness assessment.
     """
     assessments = {}
+
+    if walkforward_df.empty:
+        return assessments
 
     for signal in walkforward_df["signal"].unique():
         signal_df = walkforward_df[walkforward_df["signal"] == signal]
@@ -241,7 +232,9 @@ def check_robustness(walkforward_df: pd.DataFrame) -> dict:
         if len(test_ic) > 0 and not np.isnan(test_ic[0]):
             all_ics.append(test_ic[0])
 
-        sign_consistent = all(ic > 0 for ic in all_ics) or all(ic < 0 for ic in all_ics)
+        sign_consistent = len(all_ics) == 3 and (
+            all(ic > 0 for ic in all_ics) or all(ic < 0 for ic in all_ics)
+        )
 
         # Check significance
         any_significant = any([
@@ -267,11 +260,9 @@ def check_robustness(walkforward_df: pd.DataFrame) -> dict:
 
 
 if __name__ == "__main__":
-    # Example usage
-    from config import PROCESSED_PATH
+    from src.labels.forward import read_daily_cache
 
-    df = pd.read_csv(PROCESSED_PATH)
-    df["date"] = pd.to_datetime(df["date"])
+    df = read_daily_cache(config.PROCESSED_PATH)
 
     print("Running walk-forward analysis...")
     results = run_walkforward_analysis(df)

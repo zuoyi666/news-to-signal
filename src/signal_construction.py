@@ -28,17 +28,10 @@ def cross_sectional_zscore(df: pd.DataFrame, col: str) -> pd.Series:
     Returns:
         Series with z-scores, indexed like df.
     """
-    def zscore_group(group):
-        values = group[col]
-        mean = values.mean()
-        std = values.std()
-
-        if std == 0 or pd.isna(std):
-            return pd.Series(0.0, index=group.index)
-
-        return (values - mean) / std
-
-    return df.groupby("date", group_keys=False).apply(zscore_group)
+    groups = df.groupby("date")[col]
+    std = groups.transform("std")
+    z = (df[col] - groups.transform("mean")) / std
+    return z.where(std.notna() & std.ne(0), 0.0)
 
 
 def add_signal_sentiment_only(df: pd.DataFrame) -> pd.DataFrame:
@@ -91,7 +84,7 @@ def add_signal_full(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def main(df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+def main(df: Optional[pd.DataFrame] = None, *, save: bool = True) -> pd.DataFrame:
     """
     Run the full signal construction pipeline.
 
@@ -136,10 +129,10 @@ def main(df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     df = add_signal_sentiment_minus_uncertainty(df)
     df = add_signal_full(df)
 
-    # Save to processed path
-    os.makedirs(os.path.dirname(PROCESSED_PATH), exist_ok=True)
-    df.to_csv(PROCESSED_PATH, index=False)
-    print(f"Saved processed data to {PROCESSED_PATH}")
+    if save:
+        os.makedirs(os.path.dirname(PROCESSED_PATH), exist_ok=True)
+        df.to_csv(PROCESSED_PATH, index=False)
+        print(f"Saved processed data to {PROCESSED_PATH}")
 
     print(f"\nSignal construction complete. Shape: {df.shape}")
     print(f"Signal columns: {SIGNAL_COLS}")

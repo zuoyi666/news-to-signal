@@ -207,7 +207,7 @@ class PriceDataAggregator:
 
             hist = hist.reset_index()
             hist["Date"] = pd.to_datetime(hist["Date"]).dt.tz_localize(None)
-            hist = hist[["Date", "Close", "Volume"]].dropna()
+            hist = hist[["Date", "Close", "Volume"]].dropna(subset=["Date"])
 
             self.cache[cache_key] = hist
             return hist

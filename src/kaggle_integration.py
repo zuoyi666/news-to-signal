@@ -12,7 +12,7 @@ Installation:
     # Set up Kaggle API: https://github.com/Kaggle/kaggle-api
 
 Usage:
-    python src/kaggle_integration.py --download --dataset miguelaenlle/massive-stock-news-analysis-db-for-nlpbacktests
+    python -m src.kaggle_integration --download --dataset massive_news
 """
 
 import os
@@ -191,56 +191,16 @@ def merge_with_prices_kaggle(
     This may miss some delisted stocks.
     """
     import yfinance as yf
-    import numpy as np
+    from src.labels.forward import attach_labels
 
-    if news_df.empty:
-        return news_df
-
-    print("\nFetching prices for Kaggle news data...")
-
-    news_df = news_df.copy()
-    news_df['future_return_5d'] = np.nan
-
-    tickers = news_df['ticker'].unique()
-    print(f"Processing {len(tickers)} tickers...")
-
-    for i, ticker in enumerate(tickers):
-        if i % 50 == 0:
-            print(f"  {i}/{len(tickers)}")
-
+    def fetch(ticker):
         try:
-            # Download price data
-            stock = yf.Ticker(ticker)
-            hist = stock.history(period="2y")
+            return yf.Ticker(ticker).history(period="2y").reset_index()
+        except Exception as error:
+            print(f"Unavailable price history for {ticker} ({type(error).__name__})")
+            return None
 
-            if len(hist) < 30:
-                continue
-
-            # Calculate forward returns
-            hist['future_return_5d'] = np.log(
-                hist['Close'].shift(-6) / hist['Close'].shift(-1)
-            )
-
-            # Merge with news
-            ticker_news = news_df[news_df['ticker'] == ticker].copy()
-
-            for idx, row in ticker_news.iterrows():
-                news_date = pd.Timestamp(row['date'])
-
-                # Find closest trading day
-                mask = hist.index >= news_date
-                if mask.any():
-                    future_ret = hist.loc[mask, 'future_return_5d'].iloc[0]
-                    if not np.isnan(future_ret):
-                        news_df.loc[idx, 'future_return_5d'] = future_ret
-
-        except Exception as e:
-            continue
-
-    coverage = news_df['future_return_5d'].notna().mean()
-    print(f"\nForward return coverage: {coverage:.1%}")
-
-    return news_df
+    return attach_labels(news_df, fetch)
 
 
 def prepare_pipeline_data(
@@ -285,17 +245,15 @@ def prepare_pipeline_data(
     # Add forward returns
     df = merge_with_prices_kaggle(df)
 
-    # Filter to rows with valid returns
-    df_valid = df[df['future_return_5d'].notna()].copy()
-
-    print(f"\nFinal dataset: {len(df_valid)} rows with valid returns")
+    from src.preprocess import aggregate_headlines
+    daily = aggregate_headlines(df)
 
     # Save to raw data path
     os.makedirs(os.path.dirname(RAW_DATA_PATH), exist_ok=True)
-    df_valid.to_csv(RAW_DATA_PATH, index=False)
+    daily.to_csv(RAW_DATA_PATH, index=False)
     print(f"Saved to {RAW_DATA_PATH}")
 
-    return df_valid
+    return daily
 
 
 if __name__ == "__main__":

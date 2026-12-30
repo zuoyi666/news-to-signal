@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from pathlib import Path
 
@@ -13,7 +13,7 @@ def slugify(name: str) -> str:
 
 
 def make_run_name(experiment_name: str, suffix: str = "") -> str:
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     slug = slugify(experiment_name)
     if suffix:
         return f"exp_{ts}_{slug}_{slugify(suffix)}"

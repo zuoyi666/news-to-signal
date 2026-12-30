@@ -194,45 +194,13 @@ def merge_with_historical_prices(news_df: pd.DataFrame, prices_dir: str) -> pd.D
     Returns:
         News DataFrame with forward returns
     """
-    import numpy as np
+    from src.labels.forward import attach_labels
 
-    if news_df.empty:
-        return news_df
+    def fetch(ticker):
+        path = os.path.join(prices_dir, f"{ticker}.csv")
+        return pd.read_csv(path, parse_dates=["Date"]) if os.path.exists(path) else None
 
-    news_df = news_df.copy()
-    news_df['future_return_5d'] = np.nan
-
-    tickers = news_df['ticker'].unique()
-
-    for ticker in tickers:
-        price_path = os.path.join(prices_dir, f"{ticker}.csv")
-
-        if not os.path.exists(price_path):
-            continue
-
-        prices = pd.read_csv(price_path, parse_dates=['Date'])
-        prices = prices.sort_values('Date')
-
-        # Compute 5-day forward returns
-        prices['future_return_5d'] = np.log(
-            prices['Close'].shift(-6) / prices['Close'].shift(-1)
-        )
-
-        # Merge with news
-        ticker_news = news_df[news_df['ticker'] == ticker].copy()
-        for idx, row in ticker_news.iterrows():
-            news_date = pd.Timestamp(row['date'])
-
-            # Find closest trading day
-            mask = prices['Date'] >= news_date
-            if mask.any():
-                future_ret = prices.loc[mask, 'future_return_5d'].iloc[0]
-                news_df.loc[idx, 'future_return_5d'] = future_ret
-
-    coverage = news_df['future_return_5d'].notna().mean()
-    print(f"\nForward return coverage: {coverage:.1%}")
-
-    return news_df
+    return attach_labels(news_df, fetch)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ if not FINNHUB_KEY:
     print("ERROR: FINNHUB_API_KEY not found in .env")
     sys.exit(1)
 
-print(f"Using Finnhub API: {FINNHUB_KEY[:15]}...")
+print("Using Finnhub API")
 
 
 def fetch_finnhub_news(ticker: str, days_back: int = 365) -> list:
@@ -45,10 +45,10 @@ def fetch_finnhub_news(ticker: str, days_back: int = 365) -> list:
             data = response.json()
             return data if isinstance(data, list) else []
         else:
-            print(f"  Error {response.status_code}: {response.text[:100]}")
+            print(f"  HTTP error {response.status_code}")
             return []
     except Exception as e:
-        print(f"  Exception: {e}")
+        print(f"  Request failed ({type(e).__name__})")
         return []
 
 
